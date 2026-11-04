@@ -100,8 +100,6 @@ export class Rennari {
       const transport = this._newTransport();
       this._transport = transport;
       let opened = false;
-
-      // Ignore events from a transport that has been replaced.
       const stale = () => this._transport !== transport;
 
       transport.on('open', () => {
@@ -120,12 +118,11 @@ export class Rennari {
           }, { serializer: this.serializer.name }));
         }
 
-        for (const [, ns] of this._namespaces) {
-          if (ns.name !== '/') {
-            transport.send(encodeFrame('rennari_nsp', { name: ns.name }, {
-              serializer: this.serializer.name,
-            }));
-          }
+        for (const [name] of this._namespaces) {
+          if (name === '/') continue;
+          transport.send(encodeFrame('rennari_nsp', { name }, {
+            serializer: this.serializer.name,
+          }));
         }
 
         const queued = this._outbox;
@@ -156,7 +153,6 @@ export class Rennari {
         }
         this._fireLocal('/', 'disconnect', { code, reason });
 
-        // Closed before ever opening: settle the connect() promise.
         if (!opened) {
           reject(new Error(`rennari: connection closed before open (${code})`));
         }
@@ -254,6 +250,7 @@ export class Rennari {
       const bytes = encodeFrame(event, payload, {
         serializer: this.serializer.name,
         id,
+        namespace: nsp,
       });
       transport.send(bytes);
     };
@@ -325,6 +322,10 @@ export class Rennari {
       return;
     }
     if (frame.e === 'rennari_resumed') {
+      if (frame.d.session_id) {
+        this._sessionId = frame.d.session_id;
+        this._sessionExpiresAt = Date.now() + this.recoveryWindow;
+      }
       this._fireLocal('/', 'recovered', { offset: frame.d.offset });
       return;
     }
@@ -347,7 +348,8 @@ export class Rennari {
       return;
     }
 
-    this._fireLocal(this.defaultNamespace, frame.e, frame.d, frame);
+    const nsp = frame.n ?? '/';
+    this._fireLocal(nsp, frame.e, frame.d, frame);
   }
 }
 

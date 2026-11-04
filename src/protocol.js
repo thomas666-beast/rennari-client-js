@@ -3,6 +3,7 @@ import { encode, decode } from '@msgpack/msgpack';
 export const DEFAULT_MAX_BYTES = 64 * 1024;
 
 const EVENT_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const NSP_RE = /^\/[A-Za-z0-9_.:/-]{0,63}$/;
 const ID_RE = /^[0-9]{1,20}$/;
 const OFFSET_RE = /^[0-9]+$/;
 
@@ -12,14 +13,16 @@ export function validEventName(name) {
 
 export function validId(id) {
   if (id === undefined || id === null) return false;
-  const s = String(id);
-  return ID_RE.test(s);
+  return ID_RE.test(String(id));
 }
 
 export function validOffset(o) {
   if (o === undefined || o === null) return false;
-  const s = String(o);
-  return OFFSET_RE.test(s);
+  return OFFSET_RE.test(String(o));
+}
+
+export function validNamespaceName(name) {
+  return typeof name === 'string' && NSP_RE.test(name);
 }
 
 function checkSerializer(s) {
@@ -36,6 +39,7 @@ export function encodeFrame(event, payload, opts = {}) {
   }
   const serializer = checkSerializer(opts.serializer);
   const frame = { e: event, d: payload };
+
   if (opts.id !== undefined && opts.id !== null) {
     if (!validId(opts.id)) throw new Error('encodeFrame: invalid id');
     frame.id = Number(opts.id);
@@ -44,6 +48,13 @@ export function encodeFrame(event, payload, opts = {}) {
     if (!validOffset(opts.offset)) throw new Error('encodeFrame: invalid offset');
     frame.o = Number(opts.offset);
   }
+  if (opts.namespace !== undefined && opts.namespace !== null && opts.namespace !== '/') {
+    if (!validNamespaceName(opts.namespace)) {
+      throw new Error('encodeFrame: invalid namespace');
+    }
+    frame.n = opts.namespace;
+  }
+
   if (serializer === 'json') {
     return new TextEncoder().encode(JSON.stringify(frame));
   }
@@ -84,6 +95,9 @@ export function decodeFrame(bytes, opts = {}) {
   if (Object.prototype.hasOwnProperty.call(frame, 'id')) {
     if (!validId(frame.id)) return null;
     frame.id = Number(frame.id);
+  }
+  if (Object.prototype.hasOwnProperty.call(frame, 'n')) {
+    if (!validNamespaceName(frame.n)) return null;
   }
 
   return frame;
