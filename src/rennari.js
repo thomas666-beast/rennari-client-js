@@ -18,6 +18,9 @@ const LOCAL_EVENTS = new Set([
   'recovered',
 ]);
 
+// Close code the server uses for "unauthorized". The client does not retry on it.
+const CLOSE_UNAUTHORIZED = 4001;
+
 export class Rennari {
   constructor(url, opts = {}) {
     this.url = url;
@@ -26,6 +29,13 @@ export class Rennari {
     this.defaultAckTimeout = opts.ackTimeout ?? 5000;
     this.defaultRetries = opts.retries ?? 3;
     this.defaultNamespace = '/';
+
+    // Auth. `headers` works in Node (ws) only. `auth` works everywhere.
+    this.headers = opts.headers ?? null;
+    this.auth = opts.auth ?? null;
+    this.authEvent = opts.authEvent ?? 'auth';
+
+    this.maxOutbox = opts.maxOutbox ?? 1000;
 
     this.reconnection = opts.reconnection ?? true;
     this.reconnectionDelay = opts.reconnectionDelay ?? 1000;
@@ -87,12 +97,18 @@ export class Rennari {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
+    for (const [id, entry] of this._pending) {
+      clearTimeout(entry.timer);
+      this._pending.delete(id);
+      entry.reject(new Error('rennari: disconnected'));
+    }
+    this._outbox = [];
     if (this._transport) this._transport.close(code, reason);
     this._connected = false;
   }
 
   _newTransport() {
-    return new Transport(this.url);
+    return new Transport(this.url, { headers: this.headers });
   }
 
   _open() {
@@ -107,6 +123,23 @@ export class Rennari {
         opened = true;
         this._connected = true;
         this._reconnectAttempts = 0;
+
+        // First-message auth must be the very first frame on the socket.
+        if (this.auth) {
+          try {
+            const payload = typeof this.auth === 'function'
+              ? this.auth()
+              : this.auth;
+            transport.send(encodeFrame(this.authEvent, payload, {
+              serializer: this.serializer.name,
+            }));
+          } catch (e) {
+            this._fireLocal('/', 'error', e);
+            transport.close(CLOSE_UNAUTHORIZED, 'auth_failed');
+            reject(e);
+            return;
+          }
+        }
 
         const useResume = this.recovery
           && this._sessionId
@@ -157,7 +190,11 @@ export class Rennari {
           reject(new Error(`rennari: connection closed before open (${code})`));
         }
 
-        if (!this._intentionalDisconnect && this.reconnection) {
+        if (
+          !this._intentionalDisconnect
+          && this.reconnection
+          && code !== CLOSE_UNAUTHORIZED
+        ) {
           this._scheduleReconnect();
         }
       });
@@ -173,6 +210,7 @@ export class Rennari {
   }
 
   _scheduleReconnect() {
+    if (this._reconnectTimer) return;
     if (this._reconnectAttempts >= this.reconnectionAttempts) {
       this._fireLocal('/', 'reconnect_failed');
       return;
@@ -195,7 +233,7 @@ export class Rennari {
 
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      this._open().catch((e) => this._fireLocal('/', 'error', e));
+      this._open().catch(() => { /* errors already reported via 'error' */ });
     }, delay);
   }
 
@@ -242,11 +280,8 @@ export class Rennari {
     }
   }
 
-  _emit(nsp, event, payload, id) {
-    if (!validEventName(event)) {
-      throw new Error(`invalid event name '${event}'`);
-    }
-    const writer = (transport) => {
+  _makeWriter(nsp, event, payload, id) {
+    return (transport) => {
       const bytes = encodeFrame(event, payload, {
         serializer: this.serializer.name,
         id,
@@ -254,6 +289,11 @@ export class Rennari {
       });
       transport.send(bytes);
     };
+  }
+
+  // Sends now if open, otherwise queues. `entry` (optional) limits an ack
+  // retry to one queued copy.
+  _dispatch(writer, entry = null) {
     if (this._transport && this._transport.isOpen()) {
       writer(this._transport);
       return;
@@ -261,17 +301,37 @@ export class Rennari {
     if (!this.reconnection) {
       throw new Error('rennari: not connected');
     }
+    if (entry) {
+      if (entry.queued) return;
+      entry.queued = true;
+      const inner = writer;
+      writer = (t) => { entry.queued = false; inner(t); };
+    }
+    if (this._outbox.length >= this.maxOutbox) {
+      if (entry) entry.queued = false;
+      throw new Error('rennari: outbox full');
+    }
     this._outbox.push(writer);
   }
 
+  _emit(nsp, event, payload, id) {
+    if (!validEventName(event)) {
+      throw new Error(`invalid event name '${event}'`);
+    }
+    this._dispatch(this._makeWriter(nsp, event, payload, id));
+  }
+
   _emitWithAck(nsp, event, payload, opts = {}) {
+    if (!validEventName(event)) {
+      return Promise.reject(new Error(`invalid event name '${event}'`));
+    }
     return new Promise((resolve, reject) => {
       const timeout = opts.timeout ?? this.defaultAckTimeout;
       const retries = opts.retries ?? this.defaultRetries;
       const id = ++this._nextId;
       const entry = {
         nsp, event, payload, id, timeout, retries,
-        attempt: 0, resolve, reject, timer: null,
+        attempt: 0, queued: false, resolve, reject, timer: null,
       };
       this._pending.set(id, entry);
       this._sendPending(id);
@@ -292,7 +352,10 @@ export class Rennari {
     }
     entry.attempt++;
     try {
-      this._emit(entry.nsp, entry.event, entry.payload, entry.id);
+      this._dispatch(
+        this._makeWriter(entry.nsp, entry.event, entry.payload, entry.id),
+        entry
+      );
     } catch (e) {
       this._pending.delete(id);
       entry.reject(e);
@@ -316,17 +379,21 @@ export class Rennari {
       this._lastOffset = frame.o;
     }
 
+    const d = frame.d && typeof frame.d === 'object' ? frame.d : {};
+
     if (frame.e === 'rennari_session') {
-      this._sessionId = frame.d.id;
-      this._sessionExpiresAt = Date.now() + this.recoveryWindow;
+      if (d.id !== undefined) {
+        this._sessionId = d.id;
+        this._sessionExpiresAt = Date.now() + this.recoveryWindow;
+      }
       return;
     }
     if (frame.e === 'rennari_resumed') {
-      if (frame.d.session_id) {
-        this._sessionId = frame.d.session_id;
+      if (d.session_id) {
+        this._sessionId = d.session_id;
         this._sessionExpiresAt = Date.now() + this.recoveryWindow;
       }
-      this._fireLocal('/', 'recovered', { offset: frame.d.offset });
+      this._fireLocal('/', 'recovered', { offset: d.offset });
       return;
     }
     if (frame.e === 'rennari_resume_failed') {
@@ -339,10 +406,10 @@ export class Rennari {
       return;
     }
     if (frame.e === 'rennari_ack') {
-      const entry = this._pending.get(frame.d.id);
+      const entry = this._pending.get(d.id);
       if (entry) {
         clearTimeout(entry.timer);
-        this._pending.delete(frame.d.id);
+        this._pending.delete(d.id);
         entry.resolve(frame.d);
       }
       return;

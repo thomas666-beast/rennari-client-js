@@ -1,25 +1,22 @@
 {
-  "name": "rennari-client-js",
-  "version": "0.1.0",
-  "description": "JavaScript client for Mojo::Rennari, a small MessagePack/JSON WebSocket event framework",
+  "name": "@thomas57/rennari-client-js",
+  "version": "0.2.0",
   "type": "module",
   "main": "src/index.js",
-  "exports": {
-    ".": "./src/index.js"
+  "bin": {
+    "rennari-client": "./bin/rennari-client.mjs"
   },
   "files": [
-    "src"
+    "src",
+    "bin",
+    "templates",
+    "README.md"
   ],
   "scripts": {
-    "test": "node --test 'tests/**/*.test.js'",
-    "test:watch": "node --test --watch 'tests/**/*.test.js'"
+    "test": "node --test \"tests/*.test.js\""
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.0.0",
-    "ws": "^8.18.0"
-  },
-  "engines": {
-    "node": ">=18"
-  },
-  "license": "MIT"
+    "ws": "^8.23.0"
+  }
 }

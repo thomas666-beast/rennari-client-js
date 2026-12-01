@@ -1,35 +1,33 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { decode } from '@msgpack/msgpack';
 import {
   encodeFrame,
   decodeFrame,
   validEventName,
   validId,
   validOffset,
-  DEFAULT_MAX_BYTES,
+  validNamespaceName,
 } from '../src/protocol.js';
 
 function fromHex(hex) {
-  return Uint8Array.from(hex.match(/../g).map(b => parseInt(b, 16)));
+  return Uint8Array.from(hex.match(/../g).map((b) => parseInt(b, 16)));
 }
 
-// --- Fixtures produced by Mojo::Rennari::Protocol -------------------
+// --- Fixtures produced by the Perl implementation -------------------
 
 test('decode Perl fixture: smile msgpack', () => {
-  const hex = '82a165a5736d696c65a16481a16e01';
-  const frame = decodeFrame(fromHex(hex));
+  const frame = decodeFrame(fromHex('82a165a5736d696c65a16481a16e01'));
   assert.deepEqual(frame, { e: 'smile', d: { n: 1 } });
 });
 
 test('decode Perl fixture: smile msgpack with id', () => {
-  const hex = '83a16481a16e01a269642aa165a5736d696c65';
-  const frame = decodeFrame(fromHex(hex));
+  const frame = decodeFrame(fromHex('83a16481a16e01a269642aa165a5736d696c65'));
   assert.deepEqual(frame, { e: 'smile', d: { n: 1 }, id: 42 });
 });
 
 test('decode Perl fixture: smile msgpack with offset', () => {
-  const hex = '83a165a5736d696c65a16f07a16481a16e01';
-  const frame = decodeFrame(fromHex(hex));
+  const frame = decodeFrame(fromHex('83a165a5736d696c65a16f07a16481a16e01'));
   assert.deepEqual(frame, { e: 'smile', d: { n: 1 }, o: 7 });
 });
 
@@ -40,8 +38,7 @@ test('decode Perl fixture: smile json', () => {
 });
 
 test('decode Perl fixture: chat msgpack', () => {
-  const hex = '82a16481a474657874a568656c6c6fa165a463686174';
-  const frame = decodeFrame(fromHex(hex));
+  const frame = decodeFrame(fromHex('82a16481a474657874a568656c6c6fa165a463686174'));
   assert.deepEqual(frame, { e: 'chat', d: { text: 'hello' } });
 });
 
@@ -51,36 +48,59 @@ test('decode Perl fixture: chat json with id', () => {
   assert.deepEqual(frame, { e: 'chat', d: { text: 'hello' }, id: 99 });
 });
 
-test('decode Perl fixture: nsp:switch msgpack', () => {
-  const hex = '82a165aa6e73703a737769746368a16481a46e616d65a52f63686174';
-  const frame = decodeFrame(fromHex(hex));
-  assert.deepEqual(frame, { e: 'nsp:switch', d: { name: '/chat' } });
-});
+// --- Round trips ----------------------------------------------------
 
-// --- Round-trip -----------------------------------------------------
-
-test('encodeFrame/decodeFrame round-trip msgpack', () => {
-  const bytes = encodeFrame('smile', { n: 1 });
-  const frame = decodeFrame(bytes);
+test('round-trip msgpack', () => {
+  const frame = decodeFrame(encodeFrame('smile', { n: 1 }));
   assert.deepEqual(frame, { e: 'smile', d: { n: 1 } });
 });
 
-test('encodeFrame/decodeFrame round-trip json', () => {
+test('round-trip json', () => {
   const bytes = encodeFrame('chat', { text: 'hi' }, { serializer: 'json' });
-  const frame = decodeFrame(bytes, { serializer: 'json' });
-  assert.deepEqual(frame, { e: 'chat', d: { text: 'hi' } });
+  assert.deepEqual(decodeFrame(bytes, { serializer: 'json' }), { e: 'chat', d: { text: 'hi' } });
 });
 
 test('round-trip with id', () => {
-  const bytes = encodeFrame('smile', { n: 1 }, { id: 42 });
-  const frame = decodeFrame(bytes);
+  const frame = decodeFrame(encodeFrame('smile', { n: 1 }, { id: 42 }));
   assert.deepEqual(frame, { e: 'smile', d: { n: 1 }, id: 42 });
 });
 
 test('round-trip with offset', () => {
-  const bytes = encodeFrame('smile', { n: 1 }, { offset: 7 });
-  const frame = decodeFrame(bytes);
+  const frame = decodeFrame(encodeFrame('smile', { n: 1 }, { offset: 7 }));
   assert.deepEqual(frame, { e: 'smile', d: { n: 1 }, o: 7 });
+});
+
+test('round-trip with namespace keeps n', () => {
+  const frame = decodeFrame(encodeFrame('hello', { n: 1 }, { namespace: '/chat' }));
+  assert.equal(frame.n, '/chat');
+  assert.equal(frame.e, 'hello');
+});
+
+// --- Namespace encoding ---------------------------------------------
+
+test('encodeFrame adds n for a named namespace', () => {
+  const raw = decode(encodeFrame('hello', { n: 1 }, { namespace: '/chat' }));
+  assert.deepEqual(raw, { e: 'hello', d: { n: 1 }, n: '/chat' });
+});
+
+test('encodeFrame omits n for the default namespace', () => {
+  const raw = decode(encodeFrame('hello', { n: 1 }, { namespace: '/' }));
+  assert.deepEqual(raw, { e: 'hello', d: { n: 1 } });
+});
+
+test('encodeFrame rejects invalid namespace', () => {
+  assert.throws(() => encodeFrame('x', {}, { namespace: 'chat' }), /invalid namespace/);
+  assert.throws(() => encodeFrame('x', {}, { namespace: '/bad name' }), /invalid namespace/);
+});
+
+test('validNamespaceName', () => {
+  assert.equal(validNamespaceName('/'), true);
+  assert.equal(validNamespaceName('/chat'), true);
+  assert.equal(validNamespaceName('/a/b:c.d-e_f'), true);
+  assert.equal(validNamespaceName('chat'), false);
+  assert.equal(validNamespaceName('/' + 'a'.repeat(64)), false);
+  assert.equal(validNamespaceName(''), false);
+  assert.equal(validNamespaceName(null), false);
 });
 
 // --- Validation -----------------------------------------------------
@@ -100,18 +120,21 @@ test('validEventName', () => {
 
 test('validId', () => {
   assert.equal(validId('42'), true);
+  assert.equal(validId(42), true);
   assert.equal(validId('0'), true);
   assert.equal(validId('-1'), false);
   assert.equal(validId('1.5'), false);
   assert.equal(validId('abc'), false);
   assert.equal(validId(undefined), false);
+  assert.equal(validId(null), false);
   assert.equal(validId('1'.repeat(21)), false);
 });
 
 test('validOffset', () => {
   assert.equal(validOffset('0'), true);
-  assert.equal(validOffset('7'), true);
+  assert.equal(validOffset(7), true);
   assert.equal(validOffset('abc'), false);
+  assert.equal(validOffset('-1'), false);
   assert.equal(validOffset(undefined), false);
 });
 
@@ -120,39 +143,36 @@ test('encodeFrame rejects bad event name', () => {
   assert.throws(() => encodeFrame('bad\n', {}), /invalid event name/);
 });
 
-test('encodeFrame rejects bad id', () => {
+test('encodeFrame rejects bad id and offset', () => {
   assert.throws(() => encodeFrame('x', {}, { id: 'abc' }), /invalid id/);
+  assert.throws(() => encodeFrame('x', {}, { offset: '-1' }), /invalid offset/);
 });
 
 test('encodeFrame rejects unknown serializer', () => {
   assert.throws(() => encodeFrame('x', {}, { serializer: 'xml' }), /unsupported serializer/);
 });
 
-// --- decodeFrame rejections ----------------------------------------
+// --- decodeFrame rejections -----------------------------------------
+
+test('decodeFrame rejects null and undefined', () => {
+  assert.equal(decodeFrame(null), null);
+  assert.equal(decodeFrame(undefined), null);
+});
 
 test('decodeFrame rejects garbage', () => {
   assert.equal(decodeFrame(new Uint8Array([0xff, 0xff, 0xff])), null);
 });
 
 test('decodeFrame rejects non-map', () => {
-  // msgpack [1,2,3]
-  const hex = '93010203';
-  assert.equal(decodeFrame(fromHex(hex)), null);
+  assert.equal(decodeFrame(fromHex('93010203')), null);
 });
 
 test('decodeFrame rejects missing d', () => {
-  // msgpack {e: 'ok'}
-  const bytes = encodeFrame('ok', undefined);
-  // encodeFrame always sets d; craft one manually
-  // {e: 'ok'} in msgpack: 81a165a26f6b
-  const hex = '81a165a26f6b';
-  assert.equal(decodeFrame(fromHex(hex)), null);
+  assert.equal(decodeFrame(fromHex('81a165a26f6b')), null);
 });
 
 test('decodeFrame rejects bad event name', () => {
-  // msgpack {e: "x\ny", d: 1} — but event name invalid
-  const hex = '82a165a3780a79a16401';
-  assert.equal(decodeFrame(fromHex(hex)), null);
+  assert.equal(decodeFrame(fromHex('82a165a3780a79a16401')), null);
 });
 
 test('decodeFrame rejects frame exceeding max_bytes', () => {
@@ -161,14 +181,14 @@ test('decodeFrame rejects frame exceeding max_bytes', () => {
   assert.ok(decodeFrame(big, { max_bytes: 100_000 }) !== null);
 });
 
-// --- Cross-serializer rejection -----------------------------------
+// --- Cross-serializer rejection -------------------------------------
 
 test('msgpack bytes rejected by json decoder', () => {
-  const bytes = encodeFrame('smile', { n: 1 });
-  assert.equal(decodeFrame(bytes, { serializer: 'json' }), null);
+  assert.equal(decodeFrame(encodeFrame('smile', { n: 1 }), { serializer: 'json' }), null);
 });
 
 test('json bytes rejected by msgpack decoder', () => {
   const bytes = encodeFrame('smile', { n: 1 }, { serializer: 'json' });
   assert.equal(decodeFrame(bytes), null);
 });
+

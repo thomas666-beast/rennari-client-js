@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rennari browser test</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin: .6rem 0 .2rem; font-weight: 600; }
+  input { width: 100%; padding: .4rem; box-sizing: border-box; font: inherit; }
+  button { padding: .4rem .9rem; margin: .6rem .4rem 0 0; font: inherit; }
+  #log { background: #111; color: #ddd; padding: .8rem; height: 18rem; overflow: auto; white-space: pre-wrap; font: 13px/1.4 ui-monospace, monospace; margin-top: 1rem; }
+  .note { background: #fff6d6; padding: .6rem .8rem; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Rennari browser test</h1>
+<p class="note">A browser cannot set headers, so this page sends the app token in the first
+message (<code>auth</code>). Anything in a web page is visible to its users, so the app token
+only proves the client belongs to your app. Protect users with your own <code>authCb</code>.
+This page does not store the tokens. It speaks JSON, so set <code>SERIALIZER: 'json'</code> in the server's
+<code>config.js</code>.</p>
+
+<label for="url">Server URL</label>
+<input id="url" value="ws://127.0.0.1:3000/ws">
+<label for="app">TOKEN_APP (from the server's config.js)</label>
+<input id="app" type="password" autocomplete="off">
+<label for="user">User token (optional, passed to authCb as <code>token</code>)</label>
+<input id="user" type="password" autocomplete="off">
+
+<button id="connect">Connect</button>
+<button id="disconnect" disabled>Disconnect</button>
+<br>
+<button class="ev" disabled data-event="ping">Ping</button>
+<button class="ev" disabled data-event="whoami">Whoami</button>
+<button class="ev" disabled data-event="echo">Echo "hello"</button>
+
+<div id="log"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logBox = $('log');
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let ws = null;
+let nextId = 1;
+
+function log(text) {
+  logBox.textContent += text + '\n';
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+// A Rennari frame is { e: event, d: data, id?: ack id } in the chosen serializer.
+function encodeFrame(event, data, id) {
+  const frame = { e: event, d: data };
+  if (id !== undefined) frame.id = id;
+  return encoder.encode(JSON.stringify(frame));
+}
+
+function decodeFrame(buffer) {
+  try {
+    const frame = JSON.parse(decoder.decode(buffer));
+    return frame && typeof frame.e === 'string' ? frame : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function setConnected(on) {
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+  document.querySelectorAll('.ev').forEach((b) => { b.disabled = !on; });
+}
+
+function send(event, data) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  log('> ' + event + ' ' + JSON.stringify(data));
+  ws.send(encodeFrame(event, data, nextId++));
+}
+
+$('connect').onclick = () => {
+  const appToken = $('app').value;
+  if (!appToken) { log('Enter TOKEN_APP first.'); return; }
+
+  ws = new WebSocket($('url').value);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    // The first frame must be auth; the server sends and accepts nothing before it.
+    const auth = { app_token: appToken };
+    if ($('user').value) auth.token = $('user').value;
+    ws.send(encodeFrame('auth', auth));
+    log('connected, sent auth (tokens not shown)');
+    setConnected(true);
+  };
+
+  ws.onmessage = (msg) => {
+    const frame = decodeFrame(msg.data);
+    if (!frame) { log('< (undecodable frame)'); return; }
+    log('< ' + frame.e + ' ' + JSON.stringify(frame.d));
+  };
+
+  ws.onclose = (ev) => {
+    const hint = ev.code === 4001
+      ? ' (unauthorized: wrong token, timeout, or rejected by authCb; do not retry)'
+      : ev.code === 1006 ? ' (connection failed: server down, wrong URL, or Origin not allowed)' : '';
+    log('closed ' + ev.code + (ev.reason ? ' "' + ev.reason + '"' : '') + hint);
+    setConnected(false);
+    ws = null;
+  };
+};
+
+$('disconnect').onclick = () => { if (ws) ws.close(1000); };
+
+document.querySelectorAll('.ev').forEach((b) => {
+  b.onclick = () => {
+    const event = b.dataset.event;
+    send(event, event === 'echo' ? { message: 'hello' } : event === 'ping' ? { n: 1 } : {});
+  };
+});
+</script>
+</body>
+</html>

@@ -1,13 +1,9 @@
 export class Transport {
-  constructor(url) {
+  constructor(url, opts = {}) {
     this.url = url;
+    this.headers = opts.headers ?? null;
     this.socket = null;
-    this.listeners = {
-      open: [],
-      message: [],
-      close: [],
-      error: [],
-    };
+    this.listeners = { open: [], message: [], close: [], error: [] };
   }
 
   on(event, cb) {
@@ -18,17 +14,31 @@ export class Transport {
 
   emit(event, ...args) {
     for (const cb of this.listeners[event] || []) {
-      try { cb(...args) } catch (_e) { /* listener errors do not break transport */ }
+      try { cb(...args); } catch (_e) { /* listener errors do not break transport */ }
     }
   }
 
   connect() {
     const Ctor = pickWebSocketCtor();
-    const socket = new Ctor(this.url);
+    if (this.headers && typeof document !== 'undefined') {
+      throw new Error('rennari: headers are not supported in browsers; use the auth option');
+    }
+    const socket = this.headers
+      ? new Ctor(this.url, { headers: this.headers })
+      : new Ctor(this.url);
     if ('binaryType' in socket) socket.binaryType = 'arraybuffer';
 
     socket.addEventListener('open', () => this.emit('open'));
-    socket.addEventListener('message', (e) => this.emit('message', toBytes(e.data)));
+    socket.addEventListener('message', (e) => {
+      try {
+        const bytes = toBytes(e.data);
+        if (bytes instanceof Promise) {
+          bytes.then((b) => this.emit('message', b), (err) => this.emit('error', err));
+        } else {
+          this.emit('message', bytes);
+        }
+      } catch (err) { this.emit('error', err); }
+    });
     socket.addEventListener('close', (e) => this.emit('close', e.code, e.reason));
     socket.addEventListener('error', (e) => this.emit('error', e));
 
@@ -42,14 +52,20 @@ export class Transport {
   }
 
   close(code, reason) {
-    if (!this.socket) return;
-    try { this.socket.close(code, reason) } catch (_e) { /* already closed */ }
+    const s = this.socket;
+    if (!s) return;
     this.socket = null;
+    try { s.close(safeCloseCode(code), reason); } catch (_e) { /* already closed */ }
   }
 
   isOpen() {
-  return !!(this.socket && this.socket.readyState === 1);
+    return !!(this.socket && this.socket.readyState === 1);
   }
+}
+
+function safeCloseCode(code) {
+  if (code === undefined) return 1000;
+  return code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
 }
 
 function toBytes(data) {
